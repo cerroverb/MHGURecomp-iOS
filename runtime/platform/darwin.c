@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
@@ -118,6 +119,11 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
     return -1;
 }
 
+// (no write tracking here, as upstream runtime/platform/windows.c's plat_write_watch_faults / plat_pread_guest)
+const char *plat_write_watch_mode(void) { return "none"; }
+uint64_t plat_write_watch_faults(void) { return 0; }
+int64_t plat_pread_guest(int fd, void *dst, uint64_t n, int64_t off) { return pread(fd, dst, (size_t)n, (off_t)off); }
+
 bool plat_committed(uint64_t addr, uint64_t *end) {
     if (!g_lo || addr < g_lo || addr >= g_hi) { *end = addr + PLAT_PAGE; return false; }
     uint64_t idx = (addr - g_lo) / COMMIT_CHUNK;
@@ -158,6 +164,16 @@ void plat_sleep_until_ns(uint64_t t) {
 // ---- process
 void plat_init(void) {
     signal(SIGPIPE, SIG_IGN);
+}
+
+// As upstream runtime/platform/linux.c.
+bool plat_lock_file(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return true;
+    if (!flock(fd, LOCK_EX | LOCK_NB)) return true;  // (fd stays open: the lock goes with the process)
+    int e = errno;
+    close(fd);
+    return e != EWOULDBLOCK;
 }
 
 unsigned long plat_process_id(void) { return (unsigned long)getpid(); }
@@ -708,6 +724,30 @@ static int count_files(const char *dir, int depth) {
     return n;
 }
 int plat_count_files(const char *dir) { return count_files(dir, 0); }
+
+// As upstream runtime/platform/linux.c.
+bool plat_list_dir(const char *dir, PlatListFn fn, void *arg) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *dd = fd >= 0 ? fdopendir(fd) : NULL;
+    if (!dd) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    struct dirent *e;
+    while ((e = readdir(dd))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (e->d_type == DT_DIR) {  // (a folder: nothing else wanted of it)
+            fn(e->d_name, PLAT_ENT_DIR, 0, 0, arg);
+            continue;
+        }
+        struct stat st;  // (a file, a link, a file system without types: stat says, following a link)
+        if (fstatat(dirfd(dd), e->d_name, &st, 0) != 0) continue;
+        fn(e->d_name, S_ISDIR(st.st_mode) ? PLAT_ENT_DIR : S_ISREG(st.st_mode) ? PLAT_ENT_FILE : PLAT_ENT_OTHER,
+           (uint64_t)st.st_size, (int64_t)st.st_mtime, arg);
+    }
+    closedir(dd);
+    return true;
+}
 
 void plat_error_box(const char *msg) {
     fprintf(stderr, "\n*** %s\n", msg);

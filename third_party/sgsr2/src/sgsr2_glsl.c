@@ -8,10 +8,16 @@
 
 #include "sgsr2_glsl.h"
 
+#ifdef __APPLE__  // (Mach-O: its own section names, and C symbols carry a leading underscore; as in ffx_fsr3_glsl.c)
+#define EMBED_SECTION "__DATA,__const"
+#define EMBED_SYM "_sgsr2_glsl_data_"
+#else
+#define EMBED_SECTION ".rodata"
+#define EMBED_SYM "sgsr2_glsl_data_"
+#endif
 #define EMBED(n, file)                                                                                  \
-    __asm__(".pushsection .rodata\n.globl sgsr2_glsl_data_" #n "\nsgsr2_glsl_data_" #n ":\n.incbin \"" \
-            SGSR2_GLSL_DIR "/" file "\"\n.globl sgsr2_glsl_data_" #n "_end\nsgsr2_glsl_data_" #n       \
-            "_end:\n.popsection");                                                                      \
+    __asm__(".pushsection " EMBED_SECTION "\n.globl " EMBED_SYM #n "\n" EMBED_SYM #n ":\n.incbin \"" \
+            SGSR2_GLSL_DIR "/" file "\"\n.globl " EMBED_SYM #n "_end\n" EMBED_SYM #n "_end:\n.popsection"); \
     extern const char sgsr2_glsl_data_##n[], sgsr2_glsl_data_##n##_end[];
 
 EMBED(convert, "sgsr2_convert.fs")
