@@ -17,6 +17,7 @@
 #include "engine_module.h"
 #include "app_actions.h"
 #include "net/discord.h"
+#include "romfs.h"
 #if defined(__ANDROID__) || defined(__APPLE__)
 #include <SDL3/SDL_main.h>  // (main becomes SDL_main, which SDL's Java activity calls in libmain.so; iOS: its UIKit app)
 #endif
@@ -101,8 +102,10 @@ static void boot(const char *root) {
     atkstep_init();  // (monster attack windows' last hit test where the 30 fps game makes it: runtime/hle/atkstep.c)
     inflate_init();  // (zlib's inflate_fast as host code, for loading: runtime/hle/inflate.c)
     fastload_init();  // (shorter transitions when not in a network session: runtime/hle/fastload.c)
+    limiter_init();  // (the frame limiter sleeps instead of turning on the clock, MHGU_SLEEP_LIMITER: runtime/hle/limiter.c)
     movelog_init();  // (debug, MHGU_LOG_MOVES: runtime/hle/movelog.c)
     quickhunt_init();  // (debug, MHGU_QUICKHUNT: runtime/hle/quickhunt.c)
+    { void texslots_init(void); texslots_init(); }  // (texture / sampler descriptor slots under one lock: runtime/hle/texslots.c)
     camjit_init();  // (FSR: the main camera and its jitter: runtime/hle/camera_jitter.c)
     { void fs_commit_guard_init(void); fs_commit_guard_init(); }  // (save commits wait for other threads' writes: runtime/services/fs.c)
     mousecam_init();  // (mouse look on the hunt camera's angles: runtime/hle/mousecam.c)
@@ -204,7 +207,8 @@ static bool game_files_problem(const char *data, char *msg, size_t size) {
     // merged has 35531; the margin is for dump tools that leave out a few. MHGU_ROMFS_ANY=1 skips the check.
     char romfs[1200];
     snprintf(romfs, sizeof romfs, "%s/romfs", data);
-    int nfiles = getenv("MHGU_ROMFS_ANY") ? -1 : plat_count_files(romfs);
+    // (romfs_prescan: the scan romfs_open then takes as it is, so the folder is listed once at a start)
+    int nfiles = getenv("MHGU_ROMFS_ANY") ? -1 : romfs_prescan(romfs);
     // (spelled out, not stat: Linux's would miss a NativeNX folder, which romfs.c takes as nativeNX)
     char spelled[600];
     int case_check = spelled_on_disk(romfs, "nativeNX/system/app_shader/AppShaderPackage.mfx", true, spelled, sizeof spelled);

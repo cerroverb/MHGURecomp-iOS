@@ -120,6 +120,10 @@ PATCHES = {
     # (r4 = the player) is scaled by the frame step; 0x49430c the Moofy's run, 0x490380 its twin (motion 0x138f)
     ('main', 0x49430c): (0xEEB03A04, '{ extern float plcarry_push(uint32_t); c->v.f[6] = plcarry_push(c->r[4]); }'),
     ('main', 0x490380): (0xEEB03A04, '{ extern float plcarry_push(uint32_t); c->v.f[6] = plcarry_push(c->r[4]); }'),
+    # Ballista aim (runtime/hle/ballista.c): mode 2 of the aim turn 0x4a1738 adds the stick's pitch step to the aim
+    # once per update with no frame step (`vadd.f32 s0, s2, s0`, s2 = the aim, r4 = the player)
+    ('main', 0x4a1894): (0xEE310A00, '{ extern float ballista_aim_add(uint32_t, float, float); '
+                         'c->v.f[0] = ballista_aim_add(c->r[4], c->v.f[2], c->v.f[0]); }'),
     # Another hunter's equipment this game can't use, as a mod's new weapon type (runtime/hle/equipcheck.c): f_46e964
     # swaps a piece failing its check for an empty one of its kind and calls itself again; an empty one that fails as
     # well recursed forever (a crash when that hunter joins). The swap's `add r6, sp, #4`: an empty weapon that fails
@@ -474,6 +478,7 @@ class Module:
             out.append('}')
             return out
         out.append(f'    FN_ENTER({hx(entry)});')
+        out.append('    RET_FROM();')
 
         def jump(t):
             if entry <= t < end:
@@ -530,7 +535,12 @@ class Module:
         elif k == 'blr':
             body = f'{ins.code} c->r[14] = {hx(a + 4)}; rt_dispatch(c);'
         elif k == 'ret':
-            body = f'{ins.code} return;' if ins.code else 'return;'
+            # (the return goes back to the host caller whatever was popped: RET_CHECK logs a pc / lr that is not the
+            # one the function was called with, the stack under it overwritten - runtime/cpu.h)
+            if ins.code:
+                body = f'{ins.code} RET_CHECK(c->pc, {hx(a)}); return;'
+            else:
+                body = f'RET_CHECK(c->r[14], {hx(a)}); return;'
         elif k == 'br':
             jt = tables.get(a)
             if jt == 'all':

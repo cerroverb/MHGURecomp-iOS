@@ -39,7 +39,7 @@
 extern "C" const char *plat_utf8_path(const char *path, char *buf, size_t size);  // (runtime/platform.h)
 
 namespace {
-enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, Changelog, OfflineFriends };
+enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, Changelog, OfflineFriends, PadPick };
 enum class Command { None, Save };
 struct Row {
     std::string id, title, value;
@@ -109,7 +109,11 @@ struct State {
     bool capture_from_actions = false;  // the keybind or chat key is being chosen from the Game actions screen (Keys)
 } s;
 std::atomic<bool> request_exit, request_back, is_dirty, is_confirming, is_capturing, capture_mouse, capture_wheel,
-    capture_pointing, capture_pad;
+    capture_pointing, capture_pad, capture_controller;
+// The controller pressed while one is being chosen (View::PadPick; set on the host event thread)
+SDL_SpinLock picked_lock;
+char picked_value[sizeof Config::controller];
+std::atomic<bool> picked;
 // The game actions (runtime/actions.h, the [Actions*] sections of the ini): edited as a draft like the settings, saved
 // with them. dev: the device whose bindings the rows show (0 the controller, 1 keyboard and mouse); weapon: 0 every
 // weapon, 1..15 that class's own bindings; capture: the action an input is being chosen for (-1: none)
@@ -363,6 +367,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(render_h);
     SAME(fps);
     SAME(fsr);
+    SAME(upscaler_method);
     SAME(fsr_quality);
     SAME(fsr_sharpness);
     SAME(fsr_objmotion);
@@ -370,6 +375,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(fsr_animsurf);
     SAME(vsync);
     SAME(shader_prewarm);
+    SAME(jit);
     SAME(draw_distance);
     SAME(aniso);
     SAME(smooth_gradients);
@@ -396,6 +402,8 @@ bool equal(const Config &a, const Config &b) {
     SAME(fxaa);
     SAME(fxaa_mode);
     SAME(face_buttons);
+    SAME(stick_deadzone[0]);
+    SAME(stick_deadzone[1]);
     SAME(kbm_prompts);
     SAME(ldn_port);
     SAME(sync_small_monsters);
@@ -419,6 +427,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(mouse_smoothing);
     SAME(mouse_capture);
     SAME(menu_mouse);
+    SAME(mouse_input);
     SAME(aspect_ratio);
     SAME(fov);
     SAME(ui_anchor);
@@ -447,7 +456,7 @@ bool equal(const Config &a, const Config &b) {
     if (memcmp(a.binds, b.binds, sizeof a.binds))
         return false;
     if (strcmp(a.ldn_join, b.ldn_join) || strcmp(a.ldn_server, b.ldn_server) || strcmp(a.ldn_key, b.ldn_key) ||
-        strcmp(a.chat_key, b.chat_key) || strcmp(a.pause_key, b.pause_key) || strcmp(a.save_dir, b.save_dir) || strcmp(a.save_location, b.save_location) || strcmp(a.backup_location, b.backup_location) || strcmp(a.game_dir, b.game_dir))
+        strcmp(a.chat_key, b.chat_key) || strcmp(a.pause_key, b.pause_key) || strcmp(a.controller, b.controller) || strcmp(a.save_dir, b.save_dir) || strcmp(a.save_location, b.save_location) || strcmp(a.backup_location, b.backup_location) || strcmp(a.game_dir, b.game_dir))
         return false;
     if (strcmp(a.ldn_ryu_servers, b.ldn_ryu_servers) || strcmp(a.ldn_ryu_host, b.ldn_ryu_host) ||
         strcmp(a.ldn_ryu_pass, b.ldn_ryu_pass) || strcmp(a.ldn_room_server, b.ldn_room_server) ||
@@ -1083,6 +1092,67 @@ void capture(int bind, bool add) {
     captured_key = -1;
     push(View::KeyCapture, "capture.cancel");
 }
+// [Controls] Controller: Automatic, a connected controller, the one saved (when it is not connected), or "Press a
+// button on it": the next controller pressed (View::PadPick). Two of one model are told apart by their numbers, or by
+// pressing a button on the one wanted.
+size_t controller_id_len(const char *v) {  // (as runtime/host_input.c: "<vendor>:<product> <key>")
+    const char *a = strchr(v, ' '), *b = a ? strchr(a + 1, ' ') : nullptr;
+    return b ? (size_t)(b - v) : strlen(v);
+}
+bool same_controller(const char *a, const char *b) {
+    size_t n = controller_id_len(a);
+    return n == controller_id_len(b) && !strncmp(a, b, n);
+}
+void controller_row(std::vector<Row> &rows) {
+    HostPad pads[8];
+    int n = host_input_controllers(pads, 8);
+    std::vector<std::string> names{tr("Automatic")}, values{"Auto"};
+    bool automatic = !*s.draft.controller || !SDL_strcasecmp(s.draft.controller, "Auto");
+    int selected = automatic ? 0 : -1;
+    for (int i = 0; i < n; i++) {
+        names.push_back(pads[i].label);
+        values.push_back(pads[i].value);
+        if (!automatic && same_controller(pads[i].value, s.draft.controller))
+            selected = (int)names.size() - 1;
+    }
+    if (selected < 0) {  // (saved, not connected: its name is the value's third part)
+        size_t id = controller_id_len(s.draft.controller);
+        std::string name = s.draft.controller[id] ? s.draft.controller + id + 1 : s.draft.controller;
+        names.push_back(name + " (" + tr("not connected") + ")");
+        values.push_back(s.draft.controller);
+        selected = (int)names.size() - 1;
+    }
+    int choices_n = (int)names.size();  // (left / right go through these, not the button press)
+    names.push_back(tr("Press a button on it"));
+    Row r;
+    r.id = "controller";
+    r.title = tr("Controller");
+    r.value = names[selected];
+    keyed(r, ini("Controller"));
+    auto set = [values](int v) {
+        if (v >= (int)values.size()) {
+            picked = false;
+            push(View::PadPick, "padpick.cancel");
+        } else
+            SDL_strlcpy(s.draft.controller, values[v].c_str(), sizeof s.draft.controller);
+    };
+    r.adjust = [selected, choices_n, set](int d) { set((selected + d + choices_n) % choices_n); };
+    Row copy = r;
+    r.menu = true;
+    r.activate = [copy, names, selected, set]() { choices(copy, names, selected, set); };
+    rows.push_back(std::move(r));
+}
+// The controller pressed (View::PadPick) becomes the draft's; Esc or Cancel leaves it
+void pad_pick_rows(std::vector<Row> &r) {
+    if (picked.exchange(false)) {
+        SDL_LockSpinlock(&picked_lock);
+        SDL_strlcpy(s.draft.controller, picked_value, sizeof s.draft.controller);
+        SDL_UnlockSpinlock(&picked_lock);
+        pop();
+        return;
+    }
+    action(r, "padpick.cancel", tr("Cancel"), []() { pop(); });
+}
 // The key that opens a line of chat; red when something else already uses it
 void chat_key_row(std::vector<Row> &rows) {
     Row r;
@@ -1268,6 +1338,16 @@ bool action_take(int code) {
         a.draft.enable = true;
         s.error = tr("Rebind game actions was off: turned on, so this binding is used.");
     }
+    // (the same for the menus: a Menus row or action chosen while they are off. Simple's Menus tab is group 1; Advanced
+    //  picks an action of the Menus view)
+    bool menus = a.capture_row >= 0 ? act_row(a.capture_row)->group == 1
+                                    : a.capture >= 0 && act_view_of(a.capture) == ACT_VIEW_MB2;
+    if (menus && !a.draft.menus) {
+        a.draft.menus = true;
+        std::string note = tr("Also in the game's menus was off: turned on, so this binding is used.");
+        if (s.error.empty()) s.error = note;
+        else s.error += " " + note;
+    }
     if (a.capture_row >= 0) {  // Simple: the row's actions, then the other rows lose the input
         int row = a.capture_row;
         act_row_set(&a.draft, a.dev, row, &row_binding);
@@ -1371,7 +1451,9 @@ void row_chosen(int row, int code, uint64_t changed) {
     for (int i = 0; i < act_row_count(); i++)
         if (changed >> i & 1)
             names += (names.empty() ? "" : ", ") + std::string(tr(act_row(i)->label));
-    s.error = fmt("Taken from: %s. Choose a new button for it.", names.c_str());
+    std::string note = fmt("Taken from: %s. Choose a new button for it.", names.c_str());
+    if (s.error.empty()) s.error = note;  // (the row may also have turned the layer or the menus on: keep that note)
+    else s.error += " " + note;
 }
 // What the list and the drawing show: a context at a time (Simple merges the hunt and the town), and the keys that are not
 // actions (movement, the item bar, chat) with the keyboard
@@ -1575,7 +1657,7 @@ void action_rows(std::vector<Row> &r) {
     toggle("act.enable", "Rebind game actions", &p.enable,
            "On: the game reads the bindings below instead of the controller's buttons and the keybinds. An action left on Default keeps the button it has now. Off: nothing of the game is changed.");
     toggle("act.menus", "Also in the game's menus", &p.menus,
-           "On: the Menus actions below apply (confirm, cancel, moving, tabs). Off: the game's menus read the controller and the keybinds as before.");
+           "On: the Menus actions below apply (confirm, cancel, moving, tabs). Off: the game's menus read the controller and the keybinds as before. Choosing a binding on the Menus tab turns this on.");
     add_choice(r, "act.layout", "Layout", simple ? 0 : 1, {tr("Simple"), tr("Advanced")},
                [](int v) {
                    acts().draft.layout = acts().layout = v == 0 ? ACT_LAYOUT_SIMPLE : ACT_LAYOUT_ADVANCED;
@@ -1632,6 +1714,8 @@ void action_rows(std::vector<Row> &r) {
                    "Only matters once Interact has a binding of its own. Off: with the weapon away only Interact presses the game's A (gather, carve, talk), with it out only Attack A does. On: Attack A presses it in both cases.");
             toggle("act.split", "Split Dash from weapon R-action", &p.split,
                    "On: Dash and the weapon's R-action (guard, charge, aim) are two actions you can put on two buttons. Binding Weapon R-action turns it on by itself. Off: they are one button, as in the game.");
+            toggle("act.sprintsheathe", "Sprint sheathes the weapon", &p.sprint_sheathe,
+                   "On: pressing Sprint with the weapon out puts it away, as in the later games; keep holding it to run. Only where Sprint is not also the weapon action (guard, charge, aim): give that one an input of its own first. Off: Sprint does nothing with the weapon out, as in the game.");
         }
         advanced_rows(r);
     } else
@@ -2037,6 +2121,7 @@ void reset_section() {
         c.fps = f.fps;
         c.vsync = f.vsync;
         c.shader_prewarm = f.shader_prewarm;
+        c.jit = f.jit;
         c.draw_distance = f.draw_distance;
         c.aniso = f.aniso;
         c.smooth_gradients = f.smooth_gradients;
@@ -2069,6 +2154,9 @@ void reset_section() {
         break;
     case 2:
         c.face_buttons = f.face_buttons;
+        c.stick_deadzone[0] = f.stick_deadzone[0];
+        c.stick_deadzone[1] = f.stick_deadzone[1];
+        SDL_strlcpy(c.controller, f.controller, sizeof c.controller);
         c.background_input = f.background_input;
         c.kbm_prompts = f.kbm_prompts;
         c.menu_chord = f.menu_chord;
@@ -2080,6 +2168,7 @@ void reset_section() {
         c.mouse_smoothing = f.mouse_smoothing;
         c.mouse_capture = f.mouse_capture;
         c.menu_mouse = f.menu_mouse;
+        c.mouse_input = f.mouse_input;
         SDL_strlcpy(c.chat_key, f.chat_key, sizeof c.chat_key);
         SDL_strlcpy(c.pause_key, f.pause_key, sizeof c.pause_key);
         memcpy(c.binds, f.binds, sizeof c.binds);
@@ -2592,6 +2681,7 @@ std::vector<Row> main_rows() {
         }
         add_bool(r, "vsync", "VSync", &c.vsync, ini("VSync"));
         add_bool(r, "prewarm", "Shader prewarm", &c.shader_prewarm, ini("ShaderPrewarm"));
+        add_bool(r, "jit", "JIT (Experimental)", &c.jit, ini("JIT"));
         add_choice(r, "msaa", "MSAA",
                    c.msaa == 8   ? 3
                    : c.msaa == 4 ? 2
@@ -2642,6 +2732,8 @@ std::vector<Row> main_rows() {
             r.back().value = tr("Off (HDR)");
         }
         if (c.fsr && !c.hdr) {
+            add_choice(r, "fsr.method", tr("Upscaler method"), c.upscaler_method, {tr("FSR 3.1"), tr("SGSR 2")},
+                       [](int v) { s.draft.upscaler_method = v; }, ini("Method"));
             add_choice(
                 r, "fsr.quality", "FSR quality", c.fsr_quality,
                 {tr("Native AA"), tr("Quality"), tr("Balanced"), tr("Performance"), tr("Ultra performance")},
@@ -2677,8 +2769,13 @@ std::vector<Row> main_rows() {
         }
         break;
     case 2:
+        controller_row(r);
         add_choice(r, "face", "Face buttons", c.face_buttons, {tr("Position"), tr("Label")},
                    [](int v) { c.face_buttons = v; }, ini("FaceButtons"));
+        number(r, "stick.left", "Left stick dead zone (%)", &c.stick_deadzone[0], (int)lo("LeftStickDeadzone"),
+               (int)hi("LeftStickDeadzone"), 1, ini("LeftStickDeadzone"));
+        number(r, "stick.right", "Right stick dead zone (%)", &c.stick_deadzone[1], (int)lo("RightStickDeadzone"),
+               (int)hi("RightStickDeadzone"), 1, ini("RightStickDeadzone"));
         add_bool(r, "background", "Background input", &c.background_input, ini("BackgroundInput"));
         add_bool(r, "kbm.prompts", "Keyboard button prompts", &c.kbm_prompts, ini("KeyboardPrompts"));
         add_choice(r, "combo", "Combo input window", c.combo_window, {tr("Lenient"), tr("Strict")},
@@ -2690,6 +2787,7 @@ std::vector<Row> main_rows() {
         add_choice(r, "mouse.capture", "Mouse capture", c.mouse_capture, {tr("Click"), tr("Hunt")},
                    [](int v) { c.mouse_capture = v; }, ini("MouseCapture"));
         add_bool(r, "mouse.menus", "Mouse in menus", &c.menu_mouse, ini("MenuMouse"));
+        add_bool(r, "mouse.input", "Mouse input", &c.mouse_input, ini("MouseInput"));
         action(r, "keybinds", tr("Keybinds"), []() { push(View::Keybinds, "bind.0"); });
         r.back().help = tr("The keys and mouse buttons for the Switch controller's buttons, for moving and for the item bar, and the chat key.");
         action(r, "actions", tr("Game actions"), []() { push(View::Actions, "act.enable"); });
@@ -3033,6 +3131,11 @@ bool save() {
         if (!names.empty())
             s.error = fmt("Saved. Not set: %s. The menus cannot be used or left with the scheme that has it unset.", names.c_str());
     }
+    if (acts().draft.enable && !acts().draft.menus && act_menu_bound(&acts().draft)) {
+        std::string note = tr("Saved. Menu bindings are set, but 'Also in the game's menus' is off: the menus ignore them.");
+        if (s.error.empty()) s.error = note;
+        else s.error += " " + note;
+    }
     return true;
 }
 // Takes a key (or a mouse button) for the keybind (s.capture_bind), the chat key or the pause key (CAPTURE_*) being
@@ -3121,6 +3224,8 @@ std::vector<Row> rows_for_view(bool *open) {
         action(r, "changelog.back", tr("Back"), []() { pop(); });
     } else if (s.view == View::OfflineFriends) {
         offline_friends_rows(r);
+    } else if (s.view == View::PadPick) {
+        pad_pick_rows(r);
     } else if (s.view == View::KeyCapture && acts().capture >= 0) {
         action_capture_rows(r);
     } else if (s.view == View::KeyCapture) {
@@ -3595,6 +3700,15 @@ bool settings_panel_mouse(int button) {
     return true;
 }
 bool settings_panel_pad_capture() { return capture_pad.load(); }
+bool settings_panel_controller_capture() { return capture_controller.load(); }
+void settings_panel_controller(const char *value) {
+    if (!capture_controller.load())
+        return;
+    SDL_LockSpinlock(&picked_lock);
+    SDL_strlcpy(picked_value, value, sizeof picked_value);
+    SDL_UnlockSpinlock(&picked_lock);
+    picked = true;
+}
 void settings_panel_pad(int code) {
     if (capture_pad.load())
         captured_key = code;
@@ -3890,6 +4004,7 @@ void settings_panel(bool *open) {
                                      : s.view == View::Move       ? "Move menu"
                                      : s.view == View::Conflicts  ? "Mod conflicts"
                                      : s.view == View::OfflineFriends ? "Offline friends"
+                                     : s.view == View::PadPick ? "Press a button on the controller this window should use (Esc: cancel)"
                                      : s.view == View::Keybinds   ? "Keybinds"
                                      : s.view == View::KeyCapture && s.capture_bind == CAPTURE_PAUSE
                                          ? "Press the key for Pause/Suspend (Esc: cancel)"
@@ -4078,6 +4193,7 @@ void settings_panel(bool *open) {
     capture_pointing = s.pointing || g_bv_pointing;
     capture_wheel = capture_mouse.load();  // (the capture view doesn't scroll)
     capture_pad = for_action && acts().dev == 0;
+    capture_controller = *open && s.view == View::PadPick;
     if (!*open)
         s.editing = false;
 }
