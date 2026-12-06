@@ -69,7 +69,7 @@ __attribute__((constructor(101)))
 #endif
 static void reserve_guest_space(void) {
     if (plat_reserve_guest(GUEST_BASE, GUEST_SPACE)) return;
-    fprintf(stderr, "FATAL: the guest address window at %llx is not free\n", GUEST_BASE);
+    LOG("FATAL: the guest address window at %llx is not free\n", GUEST_BASE);
 #ifdef __APPLE__
     plat_error_box("FATAL: Failed to reserve 4 GB guest virtual address space. Check log.txt in Files > MHGU Recomp.");
 #endif
@@ -99,6 +99,7 @@ static void boot(const char *root) {
     mashrate_init();  // (mashing out of a stun at high frame rates: runtime/hle/mashrate.c)
     hatestep_init();  // (monsters' attention scores and noticing meters at high frame rates: runtime/hle/hatestep.c)
     shellstep_init();  // (bowgun Pierce shots held on a hit as at 30 fps: runtime/hle/shellstep.c)
+    emjump_init();  // (Plesioth's hop out of the water on the 30 fps arc: runtime/hle/emjump.c)
     atkstep_init();  // (monster attack windows' last hit test where the 30 fps game makes it: runtime/hle/atkstep.c)
     inflate_init();  // (zlib's inflate_fast as host code, for loading: runtime/hle/inflate.c)
     fastload_init();  // (shorter transitions when not in a network session: runtime/hle/fastload.c)
@@ -289,7 +290,7 @@ int main(int argc, char **argv) {
             strcat(save, "/save");
             g_save_dir = save;
         } else {
-            fprintf(stderr, "[main] no user data folder: saves go to save\\ beside the executable\n");
+            LOG("[main] no user data folder: saves go to save\\ beside the executable\n");
         }
 #ifdef __APPLE__
         char main_path[1200];
@@ -297,7 +298,7 @@ int main(int argc, char **argv) {
         if (access(main_path, R_OK) != 0) plat_show_missing_files_screen(main_path, doc[0] ? doc : NULL);
 #endif
         for (char msg[900]; game_files_problem(data, msg, sizeof msg);) {
-            fprintf(stderr, "%s\n", msg);
+            LOG("%s\n", msg);
 #ifdef __ANDROID__
             if (android_offer_import(msg, data, sizeof data)) continue;  // (from a folder the player picked: check again)
 #endif
