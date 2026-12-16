@@ -4,7 +4,7 @@ A fork of [morerokk/MHGURecomp](https://github.com/morerokk/MHGURecomp) for iPad
 real resolution and keeps the whole HUD visible on an iPad's 4:3 screen. New upstream releases are merged and built
 automatically. Also works on iPhone.
 
-Maintainers wanted: [MAINTAINING.md](MAINTAINING.md) explains how this fork's automatic builds work and how to run them without their current maintainer.
+Maintainers wanted. [MAINTAINING.md](MAINTAINING.md) explains how this fork's automatic builds work and how to run them without their current maintainer.
 
 No game data is included. You need your own dump of MHGU 1.4.0.
 
