@@ -279,6 +279,9 @@ ryuldn and test_jit/test_lift tests.
 - Android: env.txt takes only a list of switches (android.c env_allowed), not MHGU_GAME_LIB, and the debug command
   file is off there; a custom Vulkan driver is the app's own choice, kept in its private preferences with the file's
   SHA-256 (docs/CUSTOM-DRIVERS.md: players re-pick once); a game import refuses a document name with `/` or `..`.
+  0.23.3 to 0.24.0 turned every imported driver down ("isn't in .../files/drivers/", #601): vk_driver.c compared SDL's
+  resolved folder (/data/data/<package>) as text with Java's /data/user/0/<package>, a link to it. Both are resolved
+  first now (driver_path_inside, driver_recovery.c; make test-driver-recovery).
 - Files: forge_imgui.ini is read by the overlay itself and only [Window]/[Table] sections in range reach ImGui; mod
   and plugin fonts are checked (sizes, tables) before ImGui, and stb_truetype reads a CFF (.otf) font only within its
   CFF table (imstb_truetype.h "MHGU": the table's length instead of 512 MB, damaged INDEXes and dicts give empty
@@ -2460,6 +2463,26 @@ refuses RWX memory keeps the interpreter (jit_tls, logged).
   Quest 101 plain and with the installed mods, about 50 s
   each: nothing refused. Not checked: a plugin built with vectorization, a phone, AArch64 hardware.
 
+## Out of command memory: what the frame was drawing (issue #537, 2026-12-23)
+
+A frame that fills the game's 20 MB of command memory (cmdbuf.c: 8 MB of extra room, then FATAL) now logs what it was
+drawing, as the backtrace only ever shows the game's render thread replaying its draw queue (runtime/nvn/frame_report.c):
+    [nvn] that frame: 28.0 MB for 33346 draws. What it was drawing, the most first:
+    [nvn]    99.3%  33140 draws  model otomo\mod\ot132\o_helm132, of arc\otomo\mod\132\h.arc: from mod Some Mod
+- The frame's records are still in memory: each draw's bytes go to the model whose vertex buffer it uses, else to the
+  file of the texture bound first for it. The names come from the game's resource manager, the mods from the RomFS
+  (romfs_file_info: which overlays a file is from or was merged from).
+- Whose the archive is: a mod's (all of them, for a merged one), the game's own, or "another file, loaded by a plugin"
+  when its size isn't that of the file of its name (Skin Loader keeps its skins in the save folder). An archive nested
+  in another (map_com\m04 holds shell\st000) counts as that one.
+- When: before the FATAL's backtrace, and once a session for the first frame that needed the extra room, as its
+  recording ends (drawing that many can fail too: "descriptor pools exhausted" with 300000 draws).
+- Not told: who asked for the draws. A plugin that has the game draw one of its own models thousands of times shows up
+  as that model, from the game.
+- Tested on Windows (quest 205, one draw repeated by a test-only build): both cases, with no mods and with three
+  (one archive merged from two), a swapped and a nested archive by poking memory. Not tested: with Skin Loader itself,
+  a real runaway mod, Android / Linux in game (the arm64 objects compile).
+
 ## Mod lists: link protocol 5 (2026-12-13, uncommitted)
 
 Each game tells the others which mods and cheat codes it runs, so a later change can show them (nothing shows them
@@ -2559,11 +2582,17 @@ unchanged, so 5 plays with 4 and 3 as 4 did with 3 (a station says the host's ve
    (config.c camera_aspect: only a camera whose aspect is a preview box's the renderer drew), so the model is as big and
    as wide as at 16:9, and a prompt just under its box (the Palico Scout's "Rotate") goes with its frame; a preview window beside the menus (the Smithy's
    parchment, the Poogie costume's) goes Top with them, whichever is drawn first; layer 110 outside the loading screen
-   (the bowgun's reticle, lock-on markers) is not stretched and scales about the centre; the bowgun's ammo list (layer 103, right side below y 300; above it the HP and stamina bars' end pieces, at x 1062 when full) goes with the item
+   (the bowgun's reticle, lock-on markers) keeps its shape and the game's own place: the game projects it with the camera it draws with, already in the picture's shape, wider or taller (2026-12-24; by thirds of the canvas it jumped sideways on ultrawide); the bowgun's ammo list (layer 103, right side below y 300; above it the HP and stamina bars' end pieces, at x 1062 when full) goes with the item
    bar; a window's pieces up to 470 apart are one group (the Weapon Controls sheet's back parchment, 436 high), and a window stacked right on another of its layer
    that went the other way takes the pair's anchor with it (the chat log's "Chat" label over its box)
    (the Palico Scout's "Rotate" prompt); text of layer 94 drawn on a 97 window right after it, inside it, is part of
-   that window (the Hub Info's Canteen rows went Centre, out of their Top box at 16:10, 2026-11-24). MHGU_CONTROL `hudtrace` logs a frame's HUD quads and their anchors. Left: the HUD's layout elsewhere (title, town, quest board, item box) unverified; at Edges
+   that window (the Hub Info's Canteen rows went Centre, out of their Top box at 16:10, 2026-11-24). In a quest the mounting,
+   pinned and fishing bars (layer 101, y 512..520, x 518..774) go Centre whole: their right end went Right (issue 596,
+   2026-12-24). In a quest a layer 100
+   group wholly above y 240 goes Top, not Bottom (a mod's melody list dropped 80 at 16:10 with the Start menu open, issue
+   577, 2026-12-24). Wider than 16:9, a group of windows (97, 98, 100) with some in both halves of the canvas is placed window by
+   window, each by its own side (exec.c ui_group_hwindows: a frame is nine pieces in a fixed order): the Trader's inbox and
+   menus jumped to the centre while the details window between them was up (2026-12-24). MHGU_CONTROL `hudtrace` logs a frame's HUD quads and their anchors. Left: the HUD's layout elsewhere (title, town, quest board, item box) unverified; at Edges
    the Hunter Arts prompt goes right with its layer; whether an off-screen 3D view (equipment box preview, guild
    card) uses one of the three cameras (they are left alone unless 16:9).
 10. Keyboard remapping: an ini [Keyboard] section, one line per Switch button (`A = Mouse2`, `B = Space`; SDL key
