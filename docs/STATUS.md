@@ -560,6 +560,40 @@ as stale, and ui_update makes it again, as a switch does, the first time the cou
 once. The reload log prints the number listed. Tested (same save, Pub): Village list, departure on quest 702, abandon,
 back to the counter: 402 listed, star rows there, names in Chinese.
 
+Quests leaked at each switch (2026-12-26, #573): the list job (0x5b7cf8) frees the list's array, not the quests in it. The
+game releases those itself when an area is left (0x5b651c, the loop at 0x5b65bc) and runs the job once per area load, so
+every L / R switch left each listed quest loaded for good: 8 resources a quest (questData and its text in 7 languages). The
+resource manager's table of loaded files (manager +0x4034) has 3072 buckets of 5, and an insert that finds no room
+(0xdcb658) is dropped without a word: the file loads, but no lookup finds it, so a hunter has no body or can't move. It
+takes a long list: Definitive Edition has 1106 Hub and 547 Village quests. Seen: 15355 of 15360 in use as the armour lookups
+failed. reload_list now releases the old list first, as the game does. 5 switches, then quest 1080: 15201 in use and no
+hunter before, 3571 after, as without a switch.
+
+At the switch the menu was also gone for a frame: the counter's guide check (0x982e70) skips the state's step in the frame
+the guide's preset (+0x243c) changes, and state 0 has its own (2). ui_update now sets it along with the state. And with the
+Target panel open (+0x2438) state 0 never ran, so L / R there locked the counter up: they are ignored until it is closed.
+
+And the game stood still for a switch (0.18-0.21 s, Definitive Edition): the hook waited for the list job, which has its own
+thread. Now ui_update lets the game go on and leaves the menu alone until the job is done. Two things were left in the frame
+of the change: building the categories (0x5ba8fc) looks each listed quest up from the list's start (20 of 38 ms, now from
+the last one found), and the Hub's rank menu asks 240 quests' unlock scripts (0x5b2174, 0.2 ms each: 45 ms). Other menus of
+the game open a cache for those (0x5d8028 / 0x5d806c, 1024 answers), the quest counter doesn't; it isn't used here either, as
+the list job's thread asks scripts too: villagehub.c keeps the answers itself, from the counter's opening on. The longest
+frame is now 12 ms to the Village list and 27 ms to the Hub's (12 of it 0x723da4, asked for each quest).
+
+The wait ends after 5 s (2026-12-26): a quest whose file fails to load (a damaged or badly modded one) never gets its loaded
+bit, so the list job never ends, and the counter was locked up for good. The menu then goes on with the list as it is; L / R
+are ignored while that job runs, as starting it again (0x5b7fd8) waits for the old one to end and hung the game. If the job
+was only slow, the menu is made again when it is done. Tested with 16 zero bytes as questData_0000101.ext, and with a job
+held up for 8 s.
+
+Definitive Edition's Village quests missing after an area load (2026-12-26): with the Village list still selected, the
+counter's first opening listed 481 quests instead of 547, until L / R was pressed twice. The mod unlocks a quest of its own
+when its star's category holds an unlocked one of the game's, and the categories were still those of the area load's short
+list, which has few of the game's (above: their unlock script isn't ready then). reload_list now empties them first
+(0x5ba8fc with the list released, 0.2 ms). The mod asks for them on the list job's thread, where category_get changed the
+area type for the whole game: it no longer does there.
+
 Maps (2026-11-05): a Village quest's supply box has one Map (0x6b3), a Hub quest's four. Started from the Hub or
 Pub (hpscale's test, `hpscale_village_from_hub`), it gets 3 more in the box's last empty slots. Supply data: the
 quest arc's quest\supp\supp_<n> (rSupplyList, DTI 0x1a8acf0): f32 1.0, u32 count, then entries of 40 slots
@@ -1554,6 +1588,14 @@ what is left is the town's first frames while the prewarm still runs); the next 
 MHGU_PIPELIST_EXPORT=<file> writes pipelines.bin's records plus the loaded list's at the first draw, then copy it
 over extras/pipelines.list (MHGU_PIPELIST=<file>: read another list; MHGU_NO_PIPELIST=1: none).
 
+Scenery and models missing for good, with any MSAA setting (#617, 2026-12-26): fixed. The table of pipelines (exec.c
+pipe_tab) had 8192 slots and a draw whose pipeline found none was skipped without a word in the log. Each MSAA setting has
+its own pipelines for most of the scene (2300 at 4x in one player's cache), pipelines.bin brings all of them back at every
+start, and the shipped list comes on top: the reporter's log has 7241 + 951, exactly 8192, before the first frame. Restarting
+didn't help, deleting cache/ did until it filled up again. The table now doubles when half full. Reproduced with a forged
+pipelines.bin of 7241 records without any at 2x, Arctic Ridge at 2x: 22000 draws skipped every 2 s and a black scene, after a
+restart too; now none, and live switches between 2x, 8x, 4x and Off are right.
+
 ## Updater (2026-10-28)
 
 `mhgurecomp-updater(.exe)` (updater/, built by `make` beside the game) is a separate program that is started instead
@@ -2282,6 +2324,20 @@ refuses RWX memory keeps the interpreter (jit_tls, logged).
   and the second moves the hunter; after a restart the first is "not the one chosen" and the second is matched again.
   Not tested: real controllers (serial / path keys), two game windows at once, unplugging the chosen one.
 
+## Forge menu scale: [Application] ForgeMenuScale (issue #607, 2026-12-26)
+
+- Report: the Forge menu is hard to read on a 4K screen, and Forge's config.ini had a font size. Not a scaling bug: the
+  overlay is 12 px at 720 lines and grows with the window (36 px at 2160), so it takes the same share of a 4K picture as
+  of a 1080p one. It was small everywhere, and only the settings menu had a scale (MenuScale). A mod's own
+  nativeNX/forge/config.ini [menu] font_size is still read, and still sizes every overlay text.
+- ForgeMenuScale, 50 to 300 percent (default 100), Forge menu scale in the settings' Mods tab, live as it is set. It scales
+  the Forge window alone: text, spacing, the plugins' settings in it, and the window's size (kept inside the screen).
+  overlay.cpp forge_scale_begin / _end swap the ImGui style around that window; what a plugin writes to the style meanwhile
+  stays. Not scaled: what plugins draw over the game (forge_onImGuiFreeRender, placed to the game's picture), and widths a
+  plugin gives in pixels.
+- Checked in hidden windows made 3840x2160 (SetWindowPos past the desktop's size): 100% is as before, 50 / 200 / 300 with
+  Damage Numbers' and Key Quest Markers' settings, and changed live from the Mods tab and back.
+
 ## Forge menu key: [Controls] ForgeMenuKey (issue #519, 2026-12-03)
 
 - Report: the Forge menu opened only on the Insert key's scancode; keyboards without an Insert key reach Insert as
@@ -2714,9 +2770,10 @@ hair and face archive the game has holds its model, so an archive that's there w
 whole session: now the game's is kept and it's logged; the merge's temporary file has the process id in its name (two games
 sharing a cache/ each lost about half the merges, seen on Linux: 268 and 265 of 537; now 537 each) and the move is retried while
 something holds the file; (3) romfs reads that fail are tried 4 times and logged (they read as zeros without a word), and a
-descriptor is never closed under another thread's read. NOT found: what failed on the reporter's PC (Linux, full HD archives, so
-not (2)). Ruled out: late files (reads slowed to 1.5 s each: the loading screen waits), the engine heaps, the request pool, the
-resource table, and the loader's threads (~39,000 loads on Windows, ~11,000 on Linux, none bad). One of the issue's
+descriptor is never closed under another thread's read. What failed on the reporter's PC was none of these but the resource
+table, full after a few L / R switches at the quest counter: "Village quests in the Hub", 2026-12-26. Ruled out: late files
+(reads slowed to 1.5 s each: the loading screen waits), the engine heaps, the request pool, and the loader's threads (~39,000
+loads on Windows, ~11,000 on Linux, none bad). One of the issue's
 screenshots has the area's map missing together with the legs, so what fails isn't particular to armour. Not covered: data that
 is damaged but doesn't make the load fail. Text (.gmd) with a bad header is taken as it is, and a map archive with zeros in
 its middle (m01.arc at 0x20000) has the game write over a mutex and its loader thread wait on it for ever, with (1) off and
@@ -2856,6 +2913,17 @@ key_quest_markers.ini to the save folder), controller navigation; the game unaff
 trampolines (InputText callbacks, size constraints, list getters), mirrors of structs a plugin owns, and several
 ImGui plugins at once are written but not exercised by that plugin. MHGU_CONTROL for tests: `sdlkey [ctrl+]<key>`,
 `sdltext <text>`, `mouse <x> <y> [click]`; `mousemove <x> <y> <ms>` moves the camera as mouse look does.
+
+Overlays gone after hours of play (#603, 2026-12-24): fixed. The table of mirrors has 8192 entries and one was let go of
+only when a plugin destroyed its object. What ImGui frees by itself kept its entry: the glyphs of a font size
+(ImFontBaked_FindGlyph; the size's glyph list moves as it grows and goes when ImGui drops the size) and the font atlas's
+textures (a new one per growth or repack). Damage Numbers adds some with hits at new sizes (seen in a hunt); the
+reporter's table, with some 20 plugins, was full after three hours ("too many ImGui objects for plugins" in the log); from then on every plugin got NULL for any
+object it had not asked for before (numbers without glyphs, a mod's first foreground draw list) until a restart.
+mirrors_sweep now drops the mirrors of glyphs no live font size holds and of textures in neither the atlas's nor ImGui's
+list, when the mirrors in use reach twice what the last sweep left (512 at least) and when the table is full; one whose
+object still exists keeps its address. Still full after that: the log names the types. Rig: C:\MHGURecompile\scratch-i603
+(a plugin drawing at random sizes fills the old table in under 20 s; mk.sh builds an exe that logs the counts).
 
 Damage Numbers r30 (2026-10-26; it crashed the port at start, fine on emulators). Four gaps:
 - A hook inside a function (main+0x16dd7c, the end of f_36dc6c, which works out a hit's weak-spot flag): Forge writes
@@ -3021,3 +3089,39 @@ the process with _exit: a module's shutdown is called from there, after vkDevice
 is an export (mhgu_engine_module_api) read before the entry is called: refused after the entry had run, a newer module could
 have written past the host's table and left hooks into a library about to be unloaded. MhguHost.port_version is what a module
 checks against the port's internals, which are not an API. The fault report names the modules that were loaded.
+
+## Hitches from slow video memory (2026-12-26, issue #608)
+
+An RTX 3050 Laptop (driver 546.30) hitched every ~28 frames: the transient memory ring sat in video memory the CPU can
+write, parts of which take 15 - 24 ms per MB there instead of 0.2 - 0.4 (the reporter's measurements; not reproduced
+here). exec.c now has two rings. What is only copied (textures, 1 MB a frame, and vertex cache refreshes) goes through
+system RAM. What draws read in place stays in video memory, unless its write speed, measured when a chunk is new and at
+its first two reuses, is below 300 MB/s at two places: then that ring moves to system RAM too, with a `[vk] video memory
+is slow to write here` line in the log. `MHGU_RING_HOST=1` forces that, `0` never measures. GPU time a frame at 4K on an
+RTX 5070 Ti, before / everything in system RAM / only the copies: town 1.05 / 1.14 / 1.05 ms, hunt 1.26 / 1.35 / 1.27.
+AMD iGPU: no difference. The switch was tested with a made-up slow result. Not confirmed yet on the reporter's laptop.
+
+## Frame generation: menu windows (2026-12-24)
+
+The item box list's background slid away with the camera in generated frames: every untextured quad before the first
+textured one counted as part of the 3D picture. Only screen-wide ones do now. With the camera moving as the box opens,
+43% (Light) and 63% (FSR) of the list's pixels were wrong in a generated frame, now none. Menus that draw 3D models over a
+scene (the Smithy's preview) have a rule of their own (fsr.c menu_take), not seen at work yet.
+
+## Frame generation: review fixes (2026-12-23)
+
+A second method, `Light` (docs/FSR-PORT.md), and fixes from a code review: the pacer when generation fails mid-frame,
+the blended-depth rule limited to the 3D scene and to real blends, FG off back to 3 frames ahead and the game's state
+in pipelines.bin, the display-rate check for every VSync mode, Light's edges, Light on Vulkan 1.1. Checked on an RX 9070
+XT, Windows: quest 101 and the village, resizes, minimising, the menu, MHGU_VK11=1 with SGSR 2, FSR made to fail while
+running; the validation layer reports the same with it off, on and failing. Light's shader was chosen offline against 28
+real middle frames: 10% less error at moving edges than its first version, 20% fewer clearly wrong pixels there. Not looked
+into: a present that blocks under FIFO holding the queue lock (driver dependent). Untested: other vendors and systems.
+
+## FSR 3.1 frame generation (2026-12-22, branch feat/frame-generation)
+
+`[Upscaler] FrameGeneration` (default Off), runtime/nvn/vulkan/framegen.c; how it works: docs/FSR-PORT.md. Checked on an
+RX 9070 XT (Windows, 1280x720): quest 101 at ~34 real + 34 generated frames a second (36 without), presented 15 / 14 ms
+apart. The validation layer (with synchronization validation) reports the same messages with it off and on: a shader
+output without an attachment, one 1D image viewed as 2D, and PRESENT_AFTER_WRITE on the swapchain (all there before,
+not fixed here). Untested: other vendors and systems, window resizes, a large monster in a fight, multiplayer.
