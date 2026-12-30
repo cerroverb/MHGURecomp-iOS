@@ -90,10 +90,12 @@ static void boot(const char *root) {
     loader_load(exefs);
     kernel_init();
     dispatch_init();
+    restable_init();  // (room for more loaded files: runtime/hle/restable.c. Before the mods' patches of the code)
     mods_patch_code();  // (the mods' patches of the game's code: runtime/mods.c)
     forge_init();  // (Forge plugins in the mods: runtime/forge.c)
     hpscale_init();  // (large monster HP by the number of hunters: runtime/hle/hpscale.c)
     { void equipcheck_init(void); equipcheck_init(); }  // (a red X for weapon types this game lacks: runtime/hle/equipcheck.c)
+    latejoin_init();  // (quests joined after their host departed: runtime/hle/latejoin.c)
     villagehub_init();  // (Village quests at the Hub / Pub counter: runtime/hle/villagehub.c)
     autojoin_init();  // (invited hubs joined by the game itself: runtime/hle/autojoin.c)
     rewardbox_init();  // (quest rewards: Send to the Item Box in one go: runtime/hle/rewardbox.c)
